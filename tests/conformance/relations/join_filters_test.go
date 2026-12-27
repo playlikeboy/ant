@@ -394,5 +394,25 @@ func TestConformanceLeftJoinManyTargetFilters(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []string{"keep:dormant"}, got)
 		})
+
+		t.Run("raw condition can read unmapped target columns", func(t *testing.T) {
+			_, err := ant.Raw[any](db, "ALTER TABLE doc_labels ADD extra int").Exec(ctx)
+			require.NoError(t, err)
+
+			_, err = ant.Raw[any](
+				db,
+				"UPDATE doc_labels SET extra = 1 WHERE id = ?",
+				kept.ID,
+			).Exec(ctx)
+			require.NoError(t, err)
+
+			got, err := db.Docs.LeftJoinMany(&TaggedDocs.Labels).
+				Where(ant.SQLCond("doc_labels.extra = 1")).
+				Order(ant.Col(&TaggedDocs.Title).Asc(), ant.Col(&DocLabels.Name).Asc()).
+				Select(labelPair).
+				All(ctx)
+			require.NoError(t, err)
+			require.Equal(t, []string{"alpha:keep"}, got)
+		})
 	})
 }

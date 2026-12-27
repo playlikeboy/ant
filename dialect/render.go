@@ -574,6 +574,15 @@ func (r *renderer) node(e qb.Expr) {
 	case *qb.Param:
 		r.bind(e.Value)
 	case qb.Star:
+		switch {
+		case e.Alias != "":
+			r.quote(e.Alias)
+			r.write(".")
+		case e.Table != nil:
+			r.quote(e.Table.Name)
+			r.write(".")
+		}
+
 		r.write("*")
 	case qb.Now:
 		switch {

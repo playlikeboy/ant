@@ -226,8 +226,9 @@ func joinRelation(b *builder, kind qb.JoinKind, target source, r *meta.Relation,
 	}
 
 	if p := r.Pivot; p != nil {
-		if kind != qb.InnerJoin {
-			joinOuterPivot(b, kind, owner, s, r, link)
+		filters := b.innerFilters(s)
+		if kind != qb.InnerJoin && (len(filters) > 0 || len(r.Scope) > 0) {
+			joinOuterPivot(b, kind, owner, s, r, link, filters, picks)
 
 			return
 		}
@@ -291,32 +292,32 @@ func joinOuterPivot(
 	owner, s source,
 	r *meta.Relation,
 	link meta.Link,
+	filters []qb.Cond,
+	picks func(qb.Expr, *meta.Field) []qb.Cond,
 ) {
 	p := r.Pivot
 	pivotAlias := "ant_pivot" + strconv.Itoa(len(b.joins))
 	joinKey := pivotJoinKey(s.model)
 
-	columns := make([]qb.Selected, 0, len(s.model.Fields)+1)
-	columns = append(columns, qb.Selected{
-		Value: qb.Column{Alias: pivotAlias, Name: p.Local},
-		Alias: joinKey,
-	})
-
-	for _, f := range s.model.Fields {
-		if f.Computed {
-			continue
-		}
-
-		columns = append(columns, qb.Selected{Value: s.model.Col(f)})
+	columns := []qb.Selected{
+		{
+			Value: qb.Column{Alias: pivotAlias, Name: p.Local},
+			Alias: joinKey,
+		},
+		{
+			Value: qb.Star{Table: s.model.Table},
+		},
 	}
 
-	on := make([]qb.Cond, 0, 1+len(r.Scope))
+	targetScope := joinedScope(r, source{model: s.model}, false)
+
+	on := make([]qb.Cond, 0, 1+len(targetScope))
 	on = append(on, qb.Compare{
 		Left:  qb.Column{Alias: pivotAlias, Name: p.Foreign},
 		Op:    qb.OpEq,
 		Right: s.model.Col(link.Foreign),
 	})
-	on = append(on, r.Scope...)
+	on = append(on, targetScope...)
 
 	derived := &qb.Select{
 		Columns: columns,
@@ -328,7 +329,7 @@ func joinOuterPivot(
 				On:     on,
 			},
 		},
-		Where: b.innerFilters(s),
+		Where: filters,
 	}
 
 	alias := s.alias
@@ -338,16 +339,29 @@ func joinOuterPivot(
 
 	b.joined = append(b.joined, source{})
 
+	outerOn := []qb.Cond{
+		qb.Compare{
+			Left:  owner.col(link.Local),
+			Op:    qb.OpEq,
+			Right: qb.Column{Alias: alias, Name: joinKey},
+		},
+	}
+
+	for _, c := range r.Scope {
+		if ownerSide(r, c) {
+			outerOn = append(outerOn, c)
+		}
+	}
+
+	if r.Pick != nil {
+		key := link.Target.Key()
+		outerOn = append(outerOn, picks(qb.Column{Alias: alias, Name: key.Column}, key)...)
+	}
+
 	b.joins = append(b.joins, qb.Join{
 		Kind:   kind,
 		Source: qb.Source{Sub: derived, Alias: alias},
-		On: []qb.Cond{
-			qb.Compare{
-				Left:  owner.col(link.Local),
-				Op:    qb.OpEq,
-				Right: qb.Column{Alias: alias, Name: joinKey},
-			},
-		},
+		On:     outerOn,
 	})
 }
 

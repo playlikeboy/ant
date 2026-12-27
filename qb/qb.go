@@ -69,8 +69,11 @@ func (Secret) String() string { return "[redacted]" }
 // LogValue implements slog.LogValuer.
 func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Star is the * in COUNT(*).
-type Star struct{}
+// Star is * or table.* in a SELECT list, or the * in COUNT(*).
+type Star struct {
+	Table *TableRef
+	Alias string
+}
 
 // Now is the database's current time, to compare a stored time with: CURRENT_TIMESTAMP,
 // or what Syntax.Now gives. WithoutZone says the stored time is in a column that keeps
