@@ -69,11 +69,8 @@ func (Secret) String() string { return "[redacted]" }
 // LogValue implements slog.LogValuer.
 func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Star is * or table.* in a SELECT list, or the * in COUNT(*).
-type Star struct {
-	Table *TableRef
-	Alias string
-}
+// Star is * in a SELECT list, or the * in COUNT(*).
+type Star struct{}
 
 // Now is the database's current time, to compare a stored time with: CURRENT_TIMESTAMP,
 // or what Syntax.Now gives. WithoutZone says the stored time is in a column that keeps
@@ -496,6 +493,15 @@ func (q requalify) collectSource(s Source) {
 			q.exprs(row)
 		}
 	}
+
+	if s.Joined != nil {
+		q.collectSource(s.Joined.From)
+
+		for _, j := range s.Joined.Joins {
+			q.collectSource(j.Source)
+			q.conds(j.On)
+		}
+	}
 }
 
 // related returns a copy of a subquery with its outer references moved.
@@ -616,6 +622,20 @@ func (q requalify) source(s Source) Source {
 		}
 
 		s.Values = &values
+	}
+
+	if s.Joined != nil {
+		joined := *s.Joined
+		joined.From = q.source(joined.From)
+		joined.Joins = slices.Clone(joined.Joins)
+
+		for i, j := range joined.Joins {
+			j.Source = q.source(j.Source)
+			j.On = q.conds(j.On)
+			joined.Joins[i] = j
+		}
+
+		s.Joined = &joined
 	}
 
 	return s
@@ -899,15 +919,23 @@ type Selected struct {
 	Alias string
 }
 
-// Source is a table, subquery, name, or raw SQL in a FROM or JOIN. One with both
-// a Table and a Sub is the part of Table that Sub selects, and is written as the
-// table itself when the Lazy conditions of Sub leave none.
+// Joined is a parenthesized table join, such as (a JOIN b ON ...).
+type Joined struct {
+	From  Source
+	Joins []Join
+}
+
+// Source is a table, subquery, name, raw SQL, values list, or parenthesized
+// join in a FROM or JOIN. One with both a Table and a Sub is the part of Table
+// that Sub selects, and is written as the table itself when the Lazy
+// conditions of Sub leave none.
 type Source struct {
 	Table  *TableRef
 	Sub    *Select
 	Name   string // a CTE or other unqualified name
 	Raw    *Fragment
 	Values *Values
+	Joined *Joined
 	Alias  string
 }
 

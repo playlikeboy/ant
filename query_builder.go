@@ -226,7 +226,7 @@ func joinRelation(b *builder, kind qb.JoinKind, target source, r *meta.Relation,
 	}
 
 	if p := r.Pivot; p != nil {
-		filters := b.innerFilters(s)
+		filters := b.filters(s)
 		if kind != qb.InnerJoin && (len(filters) > 0 || len(r.Scope) > 0) {
 			joinOuterPivot(b, kind, owner, s, r, link, filters, picks)
 
@@ -283,9 +283,9 @@ func joinRelation(b *builder, kind qb.JoinKind, target source, r *meta.Relation,
 	})
 }
 
-// joinOuterPivot outer-joins a many-to-many target through a derived
-// pivot-and-target join so filtered-out targets do not leave empty rows behind
-// (#726).
+// joinOuterPivot outer-joins a many-to-many or through target via a
+// parenthesized pivot-and-target inner join so filtered-out targets do not leave
+// empty rows behind while keeping the real target table and primary key (#726).
 func joinOuterPivot(
 	b *builder,
 	kind qb.JoinKind,
@@ -297,53 +297,26 @@ func joinOuterPivot(
 ) {
 	p := r.Pivot
 	pivotAlias := "ant_pivot" + strconv.Itoa(len(b.joins))
-	joinKey := pivotJoinKey(s.model)
+	targetScope := joinedScope(r, s, false)
 
-	columns := []qb.Selected{
-		{
-			Value: qb.Column{Alias: pivotAlias, Name: p.Local},
-			Alias: joinKey,
-		},
-		{
-			Value: qb.Star{Table: s.model.Table},
-		},
-	}
-
-	targetScope := joinedScope(r, source{model: s.model}, false)
-
-	on := make([]qb.Cond, 0, 1+len(targetScope))
-	on = append(on, qb.Compare{
+	innerOn := make([]qb.Cond, 0, 1+len(targetScope)+len(filters))
+	innerOn = append(innerOn, qb.Compare{
 		Left:  qb.Column{Alias: pivotAlias, Name: p.Foreign},
 		Op:    qb.OpEq,
-		Right: s.model.Col(link.Foreign),
+		Right: s.col(link.Foreign),
 	})
-	on = append(on, targetScope...)
+	innerOn = append(innerOn, targetScope...)
+	innerOn = append(innerOn, filters...)
 
-	derived := &qb.Select{
-		Columns: columns,
-		From:    relatedPivotSource(p, pivotAlias),
-		Joins: []qb.Join{
-			{
-				Kind:   qb.InnerJoin,
-				Source: qb.Source{Table: s.model.Table},
-				On:     on,
-			},
-		},
-		Where: filters,
-	}
-
-	alias := s.alias
-	if alias == "" {
-		alias = s.model.Table.Name
-	}
-
+	// Filters were already placed inside the inner join, so statement() must not
+	// re-append them to the outer ON clause.
 	b.joined = append(b.joined, source{})
 
 	outerOn := []qb.Cond{
 		qb.Compare{
 			Left:  owner.col(link.Local),
 			Op:    qb.OpEq,
-			Right: qb.Column{Alias: alias, Name: joinKey},
+			Right: qb.Column{Alias: pivotAlias, Name: p.Local},
 		},
 	}
 
@@ -355,29 +328,25 @@ func joinOuterPivot(
 
 	if r.Pick != nil {
 		key := link.Target.Key()
-		outerOn = append(outerOn, picks(qb.Column{Alias: alias, Name: key.Column}, key)...)
+		outerOn = append(outerOn, picks(s.col(key), key)...)
 	}
 
 	b.joins = append(b.joins, qb.Join{
-		Kind:   kind,
-		Source: qb.Source{Sub: derived, Alias: alias},
-		On:     outerOn,
+		Kind: kind,
+		Source: qb.Source{
+			Joined: &qb.Joined{
+				From: relatedPivotSource(p, pivotAlias),
+				Joins: []qb.Join{
+					{
+						Kind:   qb.InnerJoin,
+						Source: qb.Source{Table: s.model.Table, Alias: s.alias},
+						On:     innerOn,
+					},
+				},
+			},
+		},
+		On: outerOn,
 	})
-}
-
-func pivotJoinKey(m *meta.Model) string {
-	const base = "ant_pivot_key"
-
-	if m.Column(base) == nil {
-		return base
-	}
-
-	for i := 1; ; i++ {
-		name := base + "_" + strconv.Itoa(i)
-		if m.Column(name) == nil {
-			return name
-		}
-	}
 }
 
 // joinOn joins target on conditions, or unconditionally for a cross join.

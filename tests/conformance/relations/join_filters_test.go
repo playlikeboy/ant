@@ -414,5 +414,34 @@ func TestConformanceLeftJoinManyTargetFilters(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []string{"alpha:keep"}, got)
 		})
+
+		if target.Name == "postgres" || target.Name == "sqlite" {
+			t.Run("GroupBy target primary key can select ungrouped target columns", func(t *testing.T) {
+				type labelCount struct {
+					Name  string
+					Count int64
+				}
+
+				LC := ant.Fields[labelCount]()
+				got, err := ant.Project[labelCount](
+					db.Docs.LeftJoinMany(&TaggedDocs.Labels).
+						Where(ant.IsNotNull(&DocLabels.ID)).
+						GroupBy(&DocLabels.ID).
+						Order(ant.Col(&DocLabels.Name).Asc()),
+					ant.Into(&LC.Name, &DocLabels.Name),
+					ant.IntoExpr(&LC.Count, ant.Count()),
+				).All(ctx)
+				require.NoError(t, err)
+
+				require.Equal(
+					t,
+					[]labelCount{
+						{Name: "dormant", Count: 1},
+						{Name: "keep", Count: 1},
+					},
+					got,
+				)
+			})
+		}
 	})
 }

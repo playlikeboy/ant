@@ -982,6 +982,7 @@ qb: type JSONType
 qb: type JSONValue
 qb: type Join
 qb: type JoinKind
+qb: type Joined
 qb: type Lazy
 qb: type Lock
 qb: type Merge

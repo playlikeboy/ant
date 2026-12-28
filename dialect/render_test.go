@@ -434,6 +434,52 @@ func TestRenderPartOfTable(t *testing.T) {
 	}
 }
 
+func TestRenderJoinedSource(t *testing.T) {
+	posts := &qb.TableRef{Name: "posts"}
+	postTags := &qb.TableRef{Name: "post_tags"}
+	tags := &qb.TableRef{Name: "tags"}
+
+	stmt := &qb.Select{
+		Columns: []qb.Selected{{Value: qb.Column{Table: posts, Name: "id"}}},
+		From:    qb.Source{Table: posts},
+		Joins: []qb.Join{{
+			Kind: qb.LeftJoin,
+			Source: qb.Source{
+				Joined: &qb.Joined{
+					From: qb.Source{Table: postTags, Alias: "p"},
+					Joins: []qb.Join{{
+						Kind:   qb.InnerJoin,
+						Source: qb.Source{Table: tags},
+						On: []qb.Cond{
+							qb.Compare{
+								Left:  qb.Column{Table: tags, Name: "id"},
+								Op:    qb.OpEq,
+								Right: qb.Column{Alias: "p", Name: "tag_id"},
+							},
+							qb.IsNull{Left: qb.Column{Table: tags, Name: "deleted_at"}},
+						},
+					}},
+				},
+			},
+			On: []qb.Cond{qb.Compare{
+				Left:  qb.Column{Alias: "p", Name: "post_id"},
+				Op:    qb.OpEq,
+				Right: qb.Column{Table: posts, Name: "id"},
+			}},
+		}},
+	}
+
+	got, _, err := postgres.Dialect.Render(stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := `SELECT "posts"."id" FROM "posts" LEFT JOIN ("post_tags" AS "p" JOIN "tags" ON "tags"."id" = "p"."tag_id" AND "tags"."deleted_at" IS NULL) ON "p"."post_id" = "posts"."id"`
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
 func TestRenderCommentCannotEscape(t *testing.T) {
 	users := &qb.TableRef{Name: "users"}
 	column := []qb.Selected{{Value: qb.Column{Table: users, Name: "age"}}}

@@ -45,6 +45,7 @@ type (
 		ID      int64
 		OrderID int64
 		Name    string
+		Hidden  bool
 	}
 
 	// PickTag has no single-column key to name a row by.
@@ -103,6 +104,7 @@ func (PickOrder) Configure(b *ant.ModelBuilder[PickOrder]) {
 func (PickItem) Configure(b *ant.ModelBuilder[PickItem]) {
 	b.Table("conf_pick_items")
 	b.Key(&PickItems.ID).NotGenerated()
+	b.Filter("shown", func(context.Context) ant.Cond { return ant.Eq(&PickItems.Hidden, false) })
 }
 
 func (PickTag) Configure(b *ant.ModelBuilder[PickTag]) {
@@ -181,6 +183,12 @@ func openPicked(t *testing.T, target testdb.Target) *PickDB {
 		&PickItem{ID: 1, OrderID: 1, Name: "tea"},
 		&PickItem{ID: 2, OrderID: 2, Name: "jam"},
 		&PickItem{ID: 3, OrderID: 4, Name: "tea"},
+		&PickItem{
+			ID:      4,
+			OrderID: 2,
+			Name:    "hidden",
+			Hidden:  true,
+		},
 	))
 
 	return db
@@ -316,6 +324,24 @@ func TestConformanceJoinReadsThePickedRow(t *testing.T) {
 				All(ctx)
 			require.NoError(t, err)
 			require.Equal(t, []pair{{1, 2}, {2, 3}, {3, 0}}, got, "each shop once")
+
+			unfiltered, err := shops.IgnoreFilters().LeftJoin(&PickShops.LastItem).
+				Select(func(s *PickShop, i *PickItem) pair {
+					if i == nil {
+						return pair{Shop: s.ID}
+					}
+
+					return pair{s.ID, i.ID}
+				}).
+				All(ctx)
+			require.NoError(t, err)
+
+			require.Equal(
+				t,
+				[]pair{{1, 4}, {2, 3}, {3, 0}},
+				unfiltered,
+				"with no filters, the hidden item is the last one",
+			)
 		})
 
 		t.Run("of its own table", func(t *testing.T) {
