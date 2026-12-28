@@ -69,7 +69,7 @@ func (Secret) String() string { return "[redacted]" }
 // LogValue implements slog.LogValuer.
 func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-// Star is * in a SELECT list, or the * in COUNT(*).
+// Star is the * in COUNT(*).
 type Star struct{}
 
 // Now is the database's current time, to compare a stored time with: CURRENT_TIMESTAMP,
@@ -509,7 +509,12 @@ func (q requalify) related(s *Select) *Select {
 	out := *s
 	out.With = slices.Clone(s.With)
 	out.Sets = slices.Clone(s.Sets)
+	out.From = cloneJoined(out.From)
 	out.Joins = slices.Clone(s.Joins)
+
+	for i := range out.Joins {
+		out.Joins[i].Source = cloneJoined(out.Joins[i].Source)
+	}
 
 	for i := range out.With {
 		out.With[i].Select = q.selectNode(out.With[i].Select)
@@ -559,28 +564,78 @@ func (s *Select) binding(name string) *Source {
 		return nil
 	}
 
-	if s.From.qualifier() == name {
-		return &s.From
-	}
-
 	var folded *Source
 
-	if strings.EqualFold(s.From.qualifier(), name) {
-		folded = &s.From
+	if exact := findBinding(&s.From, name, &folded); exact != nil {
+		return exact
 	}
 
 	for i := range s.Joins {
-		source := &s.Joins[i].Source
-		if source.qualifier() == name {
-			return source
-		}
-
-		if folded == nil && strings.EqualFold(source.qualifier(), name) {
-			folded = source
+		if exact := findBinding(&s.Joins[i].Source, name, &folded); exact != nil {
+			return exact
 		}
 	}
 
 	return folded
+}
+
+func findBinding(src *Source, name string, folded **Source) *Source {
+	if src.Joined != nil {
+		if exact := findBinding(&src.Joined.From, name, folded); exact != nil {
+			return exact
+		}
+
+		for i := range src.Joined.Joins {
+			if exact := findBinding(&src.Joined.Joins[i].Source, name, folded); exact != nil {
+				return exact
+			}
+		}
+
+		return nil
+	}
+
+	q := src.qualifier()
+	if q == name {
+		return src
+	}
+
+	if *folded == nil && strings.EqualFold(q, name) {
+		*folded = src
+	}
+
+	return nil
+}
+
+func cloneJoined(s Source) Source {
+	if s.Joined == nil {
+		return s
+	}
+
+	joined := *s.Joined
+	joined.From = cloneJoined(joined.From)
+	joined.Joins = slices.Clone(joined.Joins)
+
+	for i := range joined.Joins {
+		joined.Joins[i].Source = cloneJoined(joined.Joins[i].Source)
+	}
+
+	s.Joined = &joined
+
+	return s
+}
+
+func sourceShadows(src Source, name string) bool {
+	if src.Joined == nil {
+		return src.qualifier() == name
+	}
+
+	if sourceShadows(src.Joined.From, name) {
+		return true
+	}
+
+	return slices.ContainsFunc(src.Joined.Joins, func(j Join) bool {
+		return sourceShadows(j.Source, name)
+	})
 }
 
 func columnQualifier(c Column) string {
@@ -641,17 +696,55 @@ func (q requalify) source(s Source) Source {
 	return s
 }
 
+func (q requalify) joinedOuter(src Source, from string, outerVisible bool) (Source, bool) {
+	if src.Joined == nil {
+		return q.source(src), src.qualifier() != from
+	}
+
+	joined := *src.Joined
+	joined.Joins = slices.Clone(joined.Joins)
+
+	var innerVisible bool
+
+	joined.From, innerVisible = q.joinedOuter(joined.From, from, outerVisible)
+
+	for i := range joined.Joins {
+		j := &joined.Joins[i]
+		if !j.Lateral || (outerVisible && innerVisible) {
+			var notShadowed bool
+
+			j.Source, notShadowed = q.joinedOuter(j.Source, from, outerVisible && innerVisible)
+			innerVisible = innerVisible && notShadowed
+		} else {
+			innerVisible = innerVisible && !sourceShadows(j.Source, from)
+		}
+
+		if outerVisible && innerVisible {
+			j.On = q.conds(j.On)
+		}
+	}
+
+	src.Joined = &joined
+
+	return src, innerVisible
+}
+
 func (q requalify) outer(s *Select, from string) {
-	s.From = q.source(s.From)
-	visible := s.From.qualifier() != from
+	var visible bool
+
+	s.From, visible = q.joinedOuter(s.From, from, true)
 
 	for i := range s.Joins {
 		j := &s.Joins[i]
 		if !j.Lateral || visible {
-			j.Source = q.source(j.Source)
+			var notShadowed bool
+
+			j.Source, notShadowed = q.joinedOuter(j.Source, from, visible)
+			visible = visible && notShadowed
+		} else {
+			visible = false
 		}
 
-		visible = visible && j.Source.qualifier() != from
 		if visible {
 			j.On = q.conds(j.On)
 		}
@@ -664,15 +757,16 @@ func (q requalify) outer(s *Select, from string) {
 
 func (s *Select) rename(binding *Source, alias string) {
 	q := requalify{from: binding.qualifier(), to: alias}
-	visible := binding == &s.From
+	visible := q.renameSource(&s.From, binding, false)
 
 	for i := range s.Joins {
 		j := &s.Joins[i]
 		if j.Lateral && visible {
 			j.Source = q.source(j.Source)
+		} else {
+			visible = q.renameSource(&j.Source, binding, visible)
 		}
 
-		visible = visible || binding == &j.Source
 		if visible {
 			j.On = q.conds(j.On)
 		}
@@ -687,6 +781,29 @@ func (s *Select) rename(binding *Source, alias string) {
 		lock.Of = alias
 		s.Lock = &lock
 	}
+}
+
+func (q requalify) renameSource(src, binding *Source, visible bool) bool {
+	if src.Joined == nil {
+		return visible || src == binding
+	}
+
+	visible = q.renameSource(&src.Joined.From, binding, visible)
+
+	for i := range src.Joined.Joins {
+		j := &src.Joined.Joins[i]
+		if j.Lateral && visible {
+			j.Source = q.source(j.Source)
+		} else {
+			visible = q.renameSource(&j.Source, binding, visible)
+		}
+
+		if visible {
+			j.On = q.conds(j.On)
+		}
+	}
+
+	return visible
 }
 
 func (q requalify) inside(s *Select) {

@@ -480,6 +480,172 @@ func TestRenderJoinedSource(t *testing.T) {
 	}
 }
 
+func TestAliasedJoinedSource(t *testing.T) {
+	posts := &qb.TableRef{Name: "posts"}
+	postTags := &qb.TableRef{Name: "post_tags"}
+	tags := &qb.TableRef{Name: "tags"}
+	categories := &qb.TableRef{Name: "categories"}
+
+	t.Run("shadowed inside joined source", func(t *testing.T) {
+		sub := &qb.Select{
+			Columns: []qb.Selected{{Value: qb.Param{Value: 1}}},
+			From:    qb.Source{Table: posts},
+			Joins: []qb.Join{{
+				Kind: qb.LeftJoin,
+				Source: qb.Source{
+					Joined: &qb.Joined{
+						From: qb.Source{Table: postTags, Alias: "p"},
+						Joins: []qb.Join{{
+							Kind:   qb.InnerJoin,
+							Source: qb.Source{Table: tags},
+							On: []qb.Cond{qb.Compare{
+								Left:  qb.Column{Table: tags, Name: "id"},
+								Op:    qb.OpEq,
+								Right: qb.Column{Alias: "p", Name: "tag_id"},
+							}},
+						}},
+					},
+				},
+				On: []qb.Cond{qb.Compare{
+					Left:  qb.Column{Alias: "p", Name: "post_id"},
+					Op:    qb.OpEq,
+					Right: qb.Column{Table: posts, Name: "id"},
+				}},
+			}},
+			Where: []qb.Cond{qb.IsNull{Left: qb.Column{Table: tags, Name: "id"}}},
+		}
+
+		stmt := &qb.Select{
+			Columns: []qb.Selected{{Value: qb.Column{Alias: "x", Name: "id"}}},
+			From:    qb.Source{Table: tags, Alias: "x"},
+			Where:   []qb.Cond{qb.Aliased(qb.Exists{Select: sub}, tags, "x")},
+		}
+
+		got, _, err := postgres.Dialect.Render(stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := `SELECT "x"."id" FROM "tags" AS "x" WHERE EXISTS (SELECT $1 FROM "posts" LEFT JOIN ("post_tags" AS "p" JOIN "tags" ON "tags"."id" = "p"."tag_id") ON "p"."post_id" = "posts"."id" WHERE "tags"."id" IS NULL)`
+		if got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	t.Run("outer correlation inside joined source", func(t *testing.T) {
+		sub := &qb.Select{
+			Columns: []qb.Selected{{Value: qb.Param{Value: 1}}},
+			From:    qb.Source{Table: posts},
+			Joins: []qb.Join{{
+				Kind: qb.LeftJoin,
+				Source: qb.Source{
+					Joined: &qb.Joined{
+						From: qb.Source{Table: postTags, Alias: "p"},
+						Joins: []qb.Join{{
+							Kind:   qb.InnerJoin,
+							Source: qb.Source{Table: categories, Alias: "c"},
+							On: []qb.Cond{
+								qb.Compare{
+									Left:  qb.Column{Alias: "c", Name: "id"},
+									Op:    qb.OpEq,
+									Right: qb.Column{Alias: "p", Name: "cat_id"},
+								},
+								qb.Compare{
+									Left:  qb.Column{Alias: "c", Name: "tag_id"},
+									Op:    qb.OpEq,
+									Right: qb.Column{Table: tags, Name: "id"},
+								},
+							},
+						}},
+					},
+				},
+				On: []qb.Cond{qb.Compare{
+					Left:  qb.Column{Alias: "p", Name: "post_id"},
+					Op:    qb.OpEq,
+					Right: qb.Column{Table: posts, Name: "id"},
+				}},
+			}},
+			Where: []qb.Cond{qb.IsNull{Left: qb.Column{Table: tags, Name: "deleted_at"}}},
+		}
+
+		stmt := &qb.Select{
+			Columns: []qb.Selected{{Value: qb.Column{Alias: "x", Name: "id"}}},
+			From:    qb.Source{Table: tags, Alias: "x"},
+			Where:   []qb.Cond{qb.Aliased(qb.Exists{Select: sub}, tags, "x")},
+		}
+
+		got, _, err := postgres.Dialect.Render(stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := `SELECT "x"."id" FROM "tags" AS "x" WHERE EXISTS (SELECT $1 FROM "posts" LEFT JOIN ("post_tags" AS "p" JOIN "categories" AS "c" ON "c"."id" = "p"."cat_id" AND "c"."tag_id" = "x"."id") ON "p"."post_id" = "posts"."id" WHERE "x"."deleted_at" IS NULL)`
+		if got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	t.Run("renames colliding binding inside joined source", func(t *testing.T) {
+		sub := &qb.Select{
+			Columns: []qb.Selected{{Value: qb.Param{Value: 1}}},
+			From:    qb.Source{Table: posts},
+			Joins: []qb.Join{{
+				Kind: qb.LeftJoin,
+				Source: qb.Source{
+					Joined: &qb.Joined{
+						From: qb.Source{Table: postTags, Alias: "p"},
+						Joins: []qb.Join{{
+							Kind:   qb.InnerJoin,
+							Source: qb.Source{Table: tags, Alias: "x"},
+							On: []qb.Cond{qb.Compare{
+								Left:  qb.Column{Table: tags, Alias: "x", Name: "id"},
+								Op:    qb.OpEq,
+								Right: qb.Column{Alias: "p", Name: "tag_id"},
+							}},
+						}},
+					},
+				},
+				On: []qb.Cond{
+					qb.Compare{
+						Left:  qb.Column{Alias: "p", Name: "post_id"},
+						Op:    qb.OpEq,
+						Right: qb.Column{Table: posts, Name: "id"},
+					},
+					qb.IsNull{Left: qb.Column{Table: tags, Alias: "x", Name: "deleted_at"}},
+				},
+			}},
+			Where: []qb.Cond{
+				qb.IsNull{Left: qb.Column{Table: tags, Alias: "x", Name: "id"}},
+				qb.Compare{
+					Left:  qb.Column{Table: tags, Name: "id"},
+					Op:    qb.OpEq,
+					Right: qb.Column{Table: posts, Name: "id"},
+				},
+			},
+		}
+
+		stmt := &qb.Select{
+			Columns: []qb.Selected{{Value: qb.Column{Alias: "x", Name: "id"}}},
+			From:    qb.Source{Table: tags, Alias: "x"},
+			Where:   []qb.Cond{qb.Aliased(qb.Exists{Select: sub}, tags, "x")},
+		}
+
+		got, _, err := postgres.Dialect.Render(stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := `SELECT "x"."id" FROM "tags" AS "x" WHERE EXISTS (SELECT $1 FROM "posts" LEFT JOIN ("post_tags" AS "p" JOIN "tags" AS "x_f1" ON "x_f1"."id" = "p"."tag_id") ON "p"."post_id" = "posts"."id" AND "x_f1"."deleted_at" IS NULL WHERE "x_f1"."id" IS NULL AND "x"."id" = "posts"."id")`
+		if got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+
+		if got := sub.Joins[0].Source.Joined.Joins[0].Source.Alias; got != "x" {
+			t.Errorf("original joined source alias was mutated to %q", got)
+		}
+	})
+}
+
 func TestRenderCommentCannotEscape(t *testing.T) {
 	users := &qb.TableRef{Name: "users"}
 	column := []qb.Selected{{Value: qb.Column{Table: users, Name: "age"}}}
