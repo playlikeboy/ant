@@ -416,7 +416,7 @@ func TestConformanceLeftJoinManyTargetFilters(t *testing.T) {
 		})
 
 		if target.Name == "postgres" || target.Name == "sqlite" {
-			t.Run("GroupBy target primary key can select ungrouped target columns", func(t *testing.T) {
+			t.Run("GroupBy target PK selects ungrouped target columns", func(t *testing.T) {
 				type labelCount struct {
 					Name  string
 					Count int64
