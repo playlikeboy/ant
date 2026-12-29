@@ -174,17 +174,22 @@ func vips(ctx context.Context, accounts *ant.Table[Account]) ([]string, error) {
   to the first `ant.Open`. This maps `OrderItem` to `tbl_order_items`.
   Both callbacks receive the Go name and its conventional database name.
   For embedded fields, ant adds the embedded prefix after the column callback.
-- A field named `ID` is the primary key. A zero integer key means "generate one",
-  and the database's key is copied back after an insert. A key of another type,
-  such as `uuid.UUID` or `string`, is yours to fill: set it, generate it in
-  `Configure` with `ant.GenerateKey(b, &Docs.ID, uuid.New)`, or give it a default
-  (`ant:"default=gen_random_uuid()"`). Inserting one at its zero value returns
-  `ant.ErrZeroKey`. For keys that sort by time, even within one millisecond,
-  generate with `ids.UUIDv7[uuid.UUID]` (package `ant/ids`): a `uuid.UUID` key
-  is a `uuid` column, while a `string` key, such as one `ids.UUID` fills, is a
-  `text` column. An app's own base struct, embedded in every model, can carry
-  the generator in its own `Configure(b *ant.ModelBuilder[Entity])`: it runs on
+- A field named `ID` is the primary key. `Id` is not: `Open` refuses a model with one
+  and no key, so name it `ID`, or call `b.Key(&Docs.Id)` or `b.NoKey()`. A zero
+  integer key means "generate one", and the database's key is copied back after an
+  insert. A key of another type, such as `uuid.UUID` or `string`, is yours to fill:
+  set it, generate it in `Configure` with `ant.GenerateKey(b, &Docs.ID, uuid.New)`, or
+  give it a default (`ant:"default=gen_random_uuid()"`). Inserting one at its zero
+  value returns `ant.ErrZeroKey`. For keys that sort by time, even within one
+  millisecond, generate with `ids.UUIDv7[uuid.UUID]` (package `ant/ids`): a
+  `uuid.UUID` key is a `uuid` column, while a `string` key, such as one `ids.UUID`
+  fills, is a `text` column. An app's own base struct, embedded in every model, can
+  carry the generator in its own `Configure(b *ant.ModelBuilder[Entity])`: it runs on
   each model that embeds it, before the model's own `Configure`.
+- Don't use a type `protoc` generated as a model, or `*timestamppb.Timestamp` as a
+  field: `Open` refuses it. Keep a model with `time.Time`, and convert to and from the
+  message in one function each way. GORM's method that names a table is not called either:
+  name the table with `b.Table("...")` in `Configure`.
 - `time.Time` fields named `CreatedAt` and `UpdatedAt` are maintained by ant, on any
   model. `ant.Base` is just `ID`, `CreatedAt` and `UpdatedAt`. A zero `UpdatedAt`,
   as in a struct decoded from a request body, is stamped on every save.
@@ -215,8 +220,15 @@ func vips(ctx context.Context, accounts *ant.Table[Account]) ([]string, error) {
   `interval`, `net.IP` and `netip.Addr` are `inet`, `netip.Prefix` is `cidr`,
   `json.RawMessage` and `map[string]any` are `jsonb`, `decimal.Decimal` is `numeric`, `uint64` is
   `numeric(20,0)` (a key the database generates stays `bigint`), and a plain slice
-  is an array, as `[]string` is `text[]`. A type with no column type fails with
+  is an array, as `[]string` is `text[]`, or an array of the enum with
+  `.Enum("tag_kind", "a", "b")`. For `type Tag string`, use `[]Tag` for labels
+  or `[]*Tag` if individual elements can be `NULL`. A type with no column type fails with
   `ant.ErrNoColumnType` until `b.Column(&...).Type("...")` names one.
+  In pgx's `exec` and `simple_protocol` modes ant uses the model field to write
+  a map with string keys as JSON and a slice of Google UUIDs as `uuid[]`.
+  A raw SQL argument has no such field.
+- A nullable column is a pointer or an `sql.Null[T]`; for a slice or a map use the
+  plain type, whose nil is `NULL`. `Open` refuses an `sql.Null` of one.
 - Only pgx converts slices, maps and plain structs. On MySQL, MariaDB, SQLite and
   SQL Server, `Open` refuses such a field with `ant.ErrNoColumnType`, naming it:
   wrap it as `ant.JSON[T]`, or give the type a `driver.Valuer` and `sql.Scanner`.
@@ -260,7 +272,7 @@ Builder methods never return errors; the terminal call returns everything collec
 | `Find(ctx, key)` | `*T` by primary key, or `ant.ErrNotFound` |
 | `Count(ctx)`, `Exists(ctx)` | `int64`, `bool` |
 | `Each(ctx)` | an `iter.Seq2[T, error]` that streams; no `Include`, not tracked; in a transaction, no other statement inside the loop (`ant.ErrQueryInEach`) |
-| `Page(ctx, page, size)`, `After(ctx, cursor, size)` | numbered pages, cursor pages; `After` over a column that can be NULL needs `.NullsFirst()` or `.NullsLast()`; newest first, end with `ThenByDesc` on the key so one index serves it |
+| `Page(ctx, page, size)`, `After(ctx, cursor, size)` | numbered pages, cursor pages; on a table, `db.Users.Page(ctx, 1, 20)` goes in key order, and a query needs an `OrderBy` for its pages not to overlap; `After` over a column that can be NULL needs `.NullsFirst()` or `.NullsLast()`; newest first, end with `ThenByDesc` on the key so one index serves it; a cursor works only with the ordering it came from, and gives `ErrCursor` with another |
 | `Chunk(ctx, size, fn)` | batches; `ChunkByKey` if `fn` changes the rows; a session stops tracking each batch once `fn` leaves nothing to save, so save inside `fn` |
 | `ant.Pluck(ctx, query, &Users.Name)` | one column as `[]string` |
 
@@ -395,6 +407,10 @@ conflict column reads it back by its supplied or auto-increment primary key.
 alice := &User{Name: "Alice", Email: "alice@example.com"}
 err := db.Users.Insert(ctx, alice) // fills alice.ID, CreatedAt, UpdatedAt
 
+// The whole entity, by its key: for a PUT, or an entity loaded whole and edited.
+// Zeros are written too, so a field left out is cleared. No session needed.
+err = db.Users.Update(ctx, alice)
+
 // Bulk update: explicit assignments, so zeros and nil are written.
 n, err := db.Users.
 	Where(ant.Eq(&Users.ID, alice.ID)).
@@ -413,7 +429,15 @@ wrote, err := db.Users.Upsert(ctx, alice, ant.OnConflict(&Users.Email))
 - `InsertFrom` and `Merge` need a `GenerateKey` key mapped, since one statement
   inserts every row.
 
-- `Update` and `Delete` hang off a query, not the table: `db.Users.Where(...).Update`.
+- `db.Users.Update(ctx, user)` writes every column of the entity to the row with its key.
+  Use it for a PUT, never for a PATCH: name the columns there, with
+  `db.Users.Where(...).Update(ctx, ant.Set(...))`, or load, edit and `SaveChanges`. It
+  returns `ant.ErrNotFound` if the row is not there, soft-deleted or hidden by a filter,
+  `ant.ErrConcurrency` if the entity carries an older `Version`, and `ant.ErrZeroKey` if
+  its generated key was never set (`user.ID = id`). `CreatedAt`, immutable fields and a zero
+  `writeonly` field, such as a password hash, are left alone, and relations are
+  ignored. It takes several entities, in one transaction, and runs the hooks.
+- Bulk `Update` and `Delete` hang off a query, not the table: `db.Users.Where(...).Update`.
   With no condition they return `ant.ErrNoCondition`, as `Merge` does; `db.Users.AllRows()` opts out
   on purpose, and keeps the model's filters, which `IgnoreFilters` lifts. One assignment per field: `Set` and `Inc` on the same field is an error.
 - `Insert` also inserts the new entities a struct points at, parents first, and fills
@@ -425,11 +449,16 @@ wrote, err := db.Users.Upsert(ctx, alice, ant.OnConflict(&Users.Email))
   `DeletedAt`, and its relations, which `Insert` inserts too. `InsertOnly` drops
   the relations, not the rest. Decoded into a tracked entity loaded with its posts,
   `"Posts": []` deletes them at `SaveChanges`.
+- To set a tracked entity's many-to-many links from ids, give the slice elements
+  with only the key set, `post.Tags = []Tag{{ID: 1}, {ID: 9}}`: `SaveChanges` links
+  those rows and changes nothing in them. An element with other values set is an edit.
+- An edited row of a model without a key is `ant.ErrNoKey` at `SaveChanges`: write
+  it with `Update` and a condition.
 - Bulk `Update` and `Delete` run no hooks and don't change tracked structs.
 - `ant.SaveInterceptor` and `ant.Observer` run for `SaveChanges`, `Insert`,
-  `InsertOnly` and `FirstOrCreate` (when it inserts). `Upsert`, `DeleteByID`, bulk
-  writes and raw SQL bypass them (though `Upsert` still runs `Validate`,
-  `BeforeInsert` and `AfterInsert`).
+  `InsertOnly`, `Update` of an entity and `FirstOrCreate` (when it inserts). `Upsert`,
+  `DeleteByID`, bulk writes and raw SQL bypass them (though `Upsert` still runs
+  `Validate`, `BeforeInsert` and `AfterInsert`).
 - Every write checks the model's rules (`b.Validate`) first and sends nothing if one
   fails. `Update` checks the values given with `ant.Set`, but has no entity for the
   `Validate` method. `UpdateMany` checks the columns it names and then runs `Validate`
@@ -457,7 +486,7 @@ wrote, err := db.Users.Upsert(ctx, alice, ant.OnConflict(&Users.Email))
 ```go
 switch ant.KindOf(err) {
 case ant.KindNotFound: // 404
-case ant.KindInvalid: // 400
+case ant.KindInvalid: // 400, and for an Update with nothing to set
 case ant.KindConflict: // 409
 case ant.KindRetry, ant.KindUnavailable: // 503
 case ant.KindCanceled: // the client stopped waiting

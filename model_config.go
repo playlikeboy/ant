@@ -308,7 +308,10 @@ func (b *ModelBuilder[E]) View(name string) {
 }
 
 // NoKey removes the primary key, for rows with no identity.
-func (b *ModelBuilder[E]) NoKey() { b.model.SetKey() }
+func (b *ModelBuilder[E]) NoKey() {
+	b.model.SetKey()
+	b.model.Keyless = true
+}
 
 // NoTimestamps stops CreatedAt and UpdatedAt being maintained.
 func (b *ModelBuilder[E]) NoTimestamps() { b.model.Created, b.model.Updated = nil, nil }
@@ -611,21 +614,14 @@ func configureThrough[E, V, A, C any](
 		return out
 	}
 
-	configureModel(middle)
-
-	key := middle.Key()
-	if key == nil {
-		b.fail(ErrNoKey)
-
-		return out
-	}
-
+	// middle is not configured here: it may be the model whose Configure this is,
+	// or one with a relation through this model, and would wait for it for ever
+	// (#812).
 	if out.relation != nil {
 		out.relation.Pivot = &meta.Pivot{
 			Table:    middle.Table,
 			Middle:   middle,
-			Local:    parent.Column,
-			Foreign:  key.Column,
+			Parent:   parent,
 			ReadOnly: true,
 		}
 
@@ -813,7 +809,8 @@ func StartAt(n int64) SequenceOption { return func(s *meta.Sequence) { s.Start =
 func IncrementBy(n int64) SequenceOption { return func(s *meta.Sequence) { s.Increment = n } }
 
 // Enum stores the column as a native enum type, which migrations create and
-// extend. Removing a value takes a migration by hand, since rows may hold it.
+// extend. Removing a value takes a migration by hand, since rows may hold it. On
+// PostgreSQL, a slice that is stored as an array is an array of the enum.
 func (c *ColumnBuilder) Enum(name string, values ...string) *ColumnBuilder {
 	return c.set(func(f *meta.Field) {
 		f.Storage.Type = name

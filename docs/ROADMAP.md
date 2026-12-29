@@ -322,6 +322,7 @@ The work keeps to these. A change that breaks one needs a decision.
 - [x] Find or create: `db.Users.FirstOrCreate(ctx, v, conds...)`
 - [x] Find or initialize without saving: `db.Users.FirstOrNew(ctx, v, conds...)`
 - [x] Update or create: `db.Users.Upsert`
+- [x] Update a whole entity, with no session: `db.Users.Update(ctx, user)`
 - [x] Bulk update of different values per row: `db.Users.UpdateMany(ctx, users, ant.F(&Users.Age))`
 - [x] Bulk update from a query: `ant.SetExpr` with `ant.SubExpr`
 - [x] Bulk delete with a join: `ant.Has`, `ant.InSub`, or `ant.Exists` in `Where`
@@ -532,7 +533,7 @@ The model is defined in [decision 11](decisions/011-migration-model.md). The gui
 - [x] Streaming: `q.Each(ctx)`
 - [x] Batched reads: `q.Chunk(ctx, 500, fn)`
 - [x] Keyed batches: `q.ChunkByKey(ctx, 500, fn)`
-- [x] Offset paging helper: `q.Page(ctx, n, size)` returning items and total
+- [x] Offset paging helper: `q.Page(ctx, n, size)` returning items and total, and `db.Users.Page(ctx, n, size)` in key order
 - [x] Simple paging without a total: `q.Limit(n).Offset(m)`
 - [x] Keyset paging: `q.After(ctx, cursor, size)`
 - [x] Encoded cursors: `page.Next`

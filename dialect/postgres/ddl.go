@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/skudra-go/ant/internal/valuer"
 	"github.com/skudra-go/ant/schema"
 )
 
@@ -59,6 +60,8 @@ func (parts) ColumnType(d *schema.Dialect, t reflect.Type, f schema.Facets) (str
 		return "jsonb", true // read with json.Number, as ant.JSON is
 	case t.PkgPath() == "github.com/shopspring/decimal" && t.Name() == "Decimal":
 		return "numeric", true // named, as dialect/postgres imports no driver or library
+	case valuer.Bytes16(t):
+		return "bytea", true // such as oklog/ulid.ULID, which writes its bytes
 	case t.Kind() == reflect.Array && t.Len() == 16 && t.Elem().Kind() == reflect.Uint8:
 		return "uuid", true // the shape of github.com/google/uuid.UUID
 	case t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8:
@@ -425,19 +428,10 @@ func alterColumn(d *schema.Dialect, c schema.AlterColumn) []string {
 			statement += " COLLATE " + d.Quote(c.To.Collation)
 		}
 
-		// A column of a type ant gave an earlier default is converted as ant
-		// stored it, which no cast does. An enum casts to another type only
-		// through text.
-		if using := converted(c.From.Type, c.To.Type, d.Quote(c.To.Name)); retyped && using != "" {
-			statement += " USING " + using
-		} else if retyped && needsUsing(c.From.Type, c.To.Type) {
-			via := ""
-
-			if c.FromEnum {
-				via = "::text"
+		if retyped {
+			if using := columnConversion(c, d.Quote(c.To.Name)); using != "" {
+				statement += " USING " + using
 			}
-
-			statement += " USING " + d.Quote(c.To.Name) + via + "::" + c.To.Type
 		}
 
 		out = append(out, statement)
@@ -481,6 +475,31 @@ func alterColumn(d *schema.Dialect, c schema.AlterColumn) []string {
 	}
 
 	return out
+}
+
+func columnConversion(c schema.AlterColumn, name string) string {
+	from, to := c.From.Type, c.To.Type
+	if using := converted(from, to, name); using != "" {
+		return using
+	}
+
+	if !needsUsing(from, to) {
+		return ""
+	}
+
+	if !c.FromEnum {
+		return name + "::" + to
+	}
+
+	if strings.HasSuffix(to, "[]") {
+		if strings.HasSuffix(from, "[]") {
+			return name + "::text[]::" + to
+		}
+
+		return "CASE WHEN " + name + " IS NOT NULL THEN ARRAY[" + name + "::text]::" + to + " END"
+	}
+
+	return name + "::text::" + to
 }
 
 // converted returns the USING expression that changes column, of type from, to
@@ -564,6 +583,10 @@ func needsUsing(from, to string) bool {
 // lower case, as numeric for numeric(10,2) and timestamp with time zone for
 // timestamp(3) with time zone.
 func baseType(name string) string {
+	if strings.HasPrefix(name, `"`) {
+		return name
+	}
+
 	var b strings.Builder
 
 	depth := 0

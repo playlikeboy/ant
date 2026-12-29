@@ -77,6 +77,9 @@ type nodeWrite struct {
 	// it holds. Only that key and the scope are written, so a save checks that
 	// nothing else the application set there is lost.
 	child bool
+	// whole says to write every field and no relation, as Table.Update does, tracked
+	// or not. The row is found among those the model's queries see.
+	whole bool
 	// first says the node's statement runs before every other: the row a
 	// has-one relation let go of gives its foreign key up before the row that
 	// replaces it takes the key, which a unique key on it needs.
@@ -85,6 +88,9 @@ type nodeWrite struct {
 
 // first reports whether n's statement runs before every other.
 func (n *node) first() bool { return n.writing != nil && n.writing.first }
+
+// whole reports whether n is written whole, as Table.Update does.
+func (n *node) whole() bool { return n.writing != nil && n.writing.whole }
 
 // links returns the foreign keys to fill before writing n.
 func (n *node) links() []fkLink {
@@ -423,6 +429,19 @@ func (u *unit) insert(model *meta.Model, entity unsafe.Pointer, related bool) er
 	return nil
 }
 
+// whole schedules a whole write of an entity: every field, and no relation.
+func (u *unit) whole(model *meta.Model, entity unsafe.Pointer) error {
+	// add takes memory that holds another key for another row, as an element of a
+	// slice that moved leaves it. An entity that stays where it is had its key edited.
+	if e := u.s.tracker.Get(entity); e != nil && !e.Element() && e.KeyChanged() {
+		return fmt.Errorf("%w: %s", ErrKeyChanged, model.Type.Name())
+	}
+
+	u.writing(u.add(model, entity)).whole = true
+
+	return nil
+}
+
 // collect gathers every tracked entity and its pending changes. Relations are
 // reconciled first, because slice elements may have moved in memory, and until
 // they are matched by key, an entry's memory may hold another row.
@@ -670,7 +689,14 @@ func (u *unit) reconcile(n *node, claimed map[rowID]claim) error {
 
 		for _, entity := range r.Related(n.entity) {
 			if key, ok := link.Target.KeyOf(entity); ok {
-				if entry := members[key]; entry != nil && entry.Entity != entity {
+				entry := members[key]
+
+				switch {
+				case entry == nil || entry.Entity == entity:
+				case r.Pivot != nil && keyOnly(link.Target, entity):
+					// It names a row to link, which is linked already.
+					u.vacate(entry)
+				default:
 					u.relocate(entry, entity)
 				}
 			}
@@ -848,6 +874,17 @@ func (u *unit) vacate(entry *track.Entry) {
 	u.order = append(u.order, n)
 }
 
+// keyOnly reports whether entity holds its key and nothing else.
+func keyOnly(model *meta.Model, entity unsafe.Pointer) bool {
+	for _, f := range model.Fields {
+		if !f.Primary && !f.Value(entity).IsZero() {
+			return false
+		}
+	}
+
+	return true
+}
+
 // isNew reports whether a related entity the tracker does not know must be
 // inserted rather than linked: it has no key yet, or one the application chose.
 func isNew(model *meta.Model, entity unsafe.Pointer) bool {
@@ -960,11 +997,13 @@ func (u *unit) follow(n *node, r *meta.Relation, link meta.Link, entity unsafe.P
 	seen := u.nodes[entity] != nil
 
 	other := u.add(link.Target, entity)
-	if !seen && other.entry == nil && isNew(link.Target, entity) {
+	unmoved := u.unmoved(n, r, link, entity)
+
+	// A target that was linked when last seen is a row, also with a key the
+	// application chose.
+	if !seen && other.entry == nil && isNew(link.Target, entity) && (r.Pivot == nil || !unmoved) {
 		other.insert = true
 	}
-
-	unmoved := u.unmoved(n, r, link, entity)
 
 	if r.Pivot == nil && !link.BelongsTo && other.entry == nil && !other.insert {
 		u.writing(other).child = true
@@ -1469,6 +1508,8 @@ func (n *node) pending(assigned []*meta.Field) []*meta.Field {
 	switch {
 	case n.changed != nil:
 		return n.changed
+	case n.whole():
+		return n.wholeFields()
 	case n.entry == nil:
 		for _, f := range n.linked() {
 			if !slices.Contains(assigned, f) {
@@ -1494,6 +1535,27 @@ func (n *node) pending(assigned []*meta.Field) []*meta.Field {
 	return n.entry.Changed()
 }
 
+// wholeFields returns the fields a whole write of n sets: those an update can write,
+// without UpdatedAt and the version, which update moves on itself.
+//
+// A zero WriteOnly field is left out. No read fills one, so the zero of a loaded
+// entity says nothing of the row, and writing it would erase a password hash.
+func (n *node) wholeFields() []*meta.Field {
+	return slices.DeleteFunc(slices.Clone(n.model.Updatable()), func(f *meta.Field) bool {
+		return f == n.model.Updated || f == n.model.Version || n.unknown(f)
+	})
+}
+
+// unknown reports whether f is a WriteOnly field that n's update leaves alone, as
+// the entity holds no value for it: no read fills one, so its zero is not the row's.
+func (n *node) unknown(f *meta.Field) bool {
+	if !f.WriteOnly || n.insert || !f.Value(n.entity).IsZero() {
+		return false
+	}
+
+	return n.whole() || n.entry != nil && !n.forced && !slices.Contains(n.entry.Changed(), f)
+}
+
 // writes estimates the statements a unit needs, to avoid a transaction when
 // there is nothing to protect. A node whose model touches a parent counts the
 // parent's UPDATE too, since touch runs it after the node's own write.
@@ -1501,7 +1563,8 @@ func (u *unit) writes() int {
 	count := len(u.pivots)
 
 	for _, n := range u.order {
-		if n.insert || n.remove || n.forced || len(n.links()) > 0 || len(n.scoped()) > 0 ||
+		if n.insert || n.remove || n.forced || n.whole() || len(n.links()) > 0 ||
+			len(n.scoped()) > 0 ||
 			n.changed != nil ||
 			n.entry != nil && n.entity == n.entry.Entity && n.entry.Dirty() {
 			count++
@@ -1580,6 +1643,10 @@ func (u *unit) writesAnything() bool {
 func (u *unit) run(ctx context.Context) error {
 	order, err := u.sorted()
 	if err != nil {
+		return err
+	}
+
+	if err := u.unsaveable(order); err != nil {
 		return err
 	}
 
@@ -1715,6 +1782,28 @@ func (u *unit) run(ctx context.Context) error {
 		}
 
 		return err
+	}
+
+	return nil
+}
+
+// unsaveable returns an error for a loaded row that was changed and has no key to
+// find it by, before anything is written.
+func (u *unit) unsaveable(order []*node) error {
+	for _, n := range order {
+		if len(n.model.Keys) > 0 || n.entry == nil || n.insert || n.remove {
+			continue
+		}
+
+		if changed := n.pending(nil); len(changed) > 0 {
+			return fmt.Errorf(
+				"%w: %s was changed (%s) and can't be saved without one: name a key with b.Key, "+
+					"or write the row with Update and a condition",
+				ErrNoKey,
+				n.model.Type.Name(),
+				changed[0].Name,
+			)
+		}
 	}
 
 	return nil
@@ -2080,7 +2169,15 @@ func (u *unit) write(ctx context.Context, to exec.Executor, n *node, assigned []
 		return n.afterInsert(ctx)
 	}
 
+	if n.whole() {
+		u.stampKind(n)
+	}
+
 	if len(n.pending(assigned)) == 0 {
+		if n.whole() {
+			return u.present(ctx, to, n)
+		}
+
 		return nil
 	}
 
@@ -2182,16 +2279,21 @@ func (u *unit) stamp(n *node) {
 		}
 	}
 
-	if d := n.model.Discriminator; d != nil && d.Value(n.entity).IsZero() {
-		d.Value(n.entity).Set(reflect.ValueOf(n.model.DiscriminatorValue))
-		n.stamped = append(n.stamped, d)
-	}
+	u.stampKind(n)
 
 	for _, f := range n.model.Keys {
 		if f.Generator != nil && f.Value(n.entity).IsZero() {
 			f.Generator(n.entity)
 			n.stamped = append(n.stamped, f)
 		}
+	}
+}
+
+// stampKind fills an empty discriminator with the model's own value.
+func (u *unit) stampKind(n *node) {
+	if d := n.model.Discriminator; d != nil && d.Value(n.entity).IsZero() {
+		d.Value(n.entity).Set(reflect.ValueOf(n.model.DiscriminatorValue))
+		n.stamped = append(n.stamped, d)
 	}
 }
 
@@ -2461,6 +2563,13 @@ func (u *unit) insertBatch(
 
 	generated := key != nil && key.Generated && key.Value(first.entity).IsZero()
 
+	// A row that writes no column is DEFAULT VALUES, which is one row.
+	if !slices.ContainsFunc(first.model.Writable(), func(f *meta.Field) bool {
+		return !generated || !f.Generated
+	}) {
+		return nil, nil
+	}
+
 	if slices.ContainsFunc(first.model.Relations, func(r *meta.Relation) bool { return r.Touch }) {
 		return nil, nil
 	}
@@ -2596,6 +2705,8 @@ type rowMatch struct {
 	checks []*meta.Field
 	// values are the keys, and then what each check compares with, nil for NULL.
 	values []any
+	// visible leaves out soft-deleted rows as well, as the model's queries do.
+	visible bool
 }
 
 // keyMatch finds the node's row by the key it was loaded with.
@@ -2606,7 +2717,12 @@ func (n *node) keyMatch() (rowMatch, error) {
 	}
 
 	loaded := n.entry != nil && n.entry.HasOriginal()
-	m := rowMatch{model: n.model, values: make([]any, len(keys), len(keys)+len(n.model.Tokens()))}
+
+	m := rowMatch{
+		model:   n.model,
+		values:  make([]any, len(keys), len(keys)+len(n.model.Tokens())),
+		visible: n.whole(),
+	}
 
 	for i, f := range keys {
 		if loaded {
@@ -2621,16 +2737,17 @@ func (n *node) keyMatch() (rowMatch, error) {
 
 // byKey is the match with no checks.
 func (m rowMatch) byKey() rowMatch {
-	return rowMatch{model: m.model, values: m.values[:len(m.model.Keys)]}
+	return rowMatch{model: m.model, values: m.values[:len(m.model.Keys)], visible: m.visible}
 }
 
 // where returns the conditions of the match, with the model's own filters if
 // filtered is set.
-func (m rowMatch) where(filtered bool) []qb.Cond {
-	return matchConds(m.model, m.checks, m.values, filtered)
-}
+func (m rowMatch) where(filtered bool) []qb.Cond { return m.conds(m.values, filtered) }
 
-func matchConds(model *meta.Model, checks []*meta.Field, values []any, filtered bool) []qb.Cond {
+// conds is where with values in place of the match's own.
+func (m rowMatch) conds(values []any, filtered bool) []qb.Cond {
+	model, checks := m.model, m.checks
+
 	out := make([]qb.Cond, 0, len(values)+len(model.Filters))
 
 	for i, f := range model.Keys {
@@ -2645,7 +2762,11 @@ func matchConds(model *meta.Model, checks []*meta.Field, values []any, filtered 
 		}
 	}
 
-	if filtered {
+	switch {
+	case !filtered:
+	case m.visible:
+		out = append(out, modelFilters(source{model: model}, nil)...)
+	default:
 		out = append(out, writeFilters(model)...)
 	}
 
@@ -2994,10 +3115,9 @@ func (u *unit) update(ctx context.Context, to exec.Executor, n *node) error {
 		return fmt.Errorf("%w: %s", ErrReadOnly, n.model.Type.Name())
 	}
 
-	u.stampUpdate(n)
-
-	// The checks read the version before it is moved on.
+	// The checks read the version and the times before they are moved on.
 	u.check(n, &match)
+	u.stampUpdate(n)
 	u.bumpVersion(n)
 
 	w := rowWrite{match: match, set: n.changed, values: make([]any, len(n.changed))}
@@ -3028,7 +3148,8 @@ func (u *unit) update(ctx context.Context, to exec.Executor, n *node) error {
 
 // filledOnWrite returns the fields of n the database fills on every write,
 // generated columns and those a trigger keeps, if the unit may write into its
-// entity.
+// entity. For an entity written whole they include those the row keeps and the
+// entity does not hold, as one built from a request body has no CreatedAt.
 func filledOnWrite(n *node) []*meta.Field {
 	if !n.writesInto() {
 		return nil
@@ -3037,12 +3158,20 @@ func filledOnWrite(n *node) []*meta.Field {
 	var out []*meta.Field
 
 	for _, f := range n.model.Fields {
-		if f.ReadOnly && !f.Computed && !f.WriteOnly {
+		if f.ReadOnly && !f.Computed && !f.WriteOnly || n.keeps(f) {
 			out = append(out, f)
 		}
 	}
 
 	return out
+}
+
+// keeps reports whether a whole write of n leaves f as the row has it, and n's
+// entity does not hold that value.
+func (n *node) keeps(f *meta.Field) bool {
+	return n.whole() && !f.WriteOnly && !f.Computed &&
+		(f == n.model.Created || f == n.model.Version || f.Immutable) &&
+		f.Value(n.entity).IsZero()
 }
 
 // readBack reads back what the database filled in an update, as an insert
@@ -3126,6 +3255,12 @@ func (n *node) untrackedVersion() (reflect.Value, bool) {
 // and otherwise the one an earlier write of this unit gave the row, if any, as
 // when another instance of the row was saved first.
 func (u *unit) check(n *node, m *rowMatch) {
+	if n.whole() && n.entry == nil {
+		u.checkCarried(n, m)
+
+		return
+	}
+
 	// An untracked copy is checked against the version it carries, as Upsert
 	// checks one.
 	if version, ok := n.untrackedVersion(); ok {
@@ -3167,6 +3302,28 @@ func (u *unit) check(n *node, m *rowMatch) {
 		}
 
 		m.values = append(m.values, value)
+	}
+}
+
+// checkCarried adds to m that the row still holds the version and the tokens an
+// untracked entity written whole carries, as when it was loaded without tracking. A
+// zero one is not known, and nothing is checked. Nor is a token the application
+// writes itself: the entity may hold its new value, and the old one is gone.
+func (u *unit) checkCarried(n *node, m *rowMatch) {
+	model := n.model
+
+	for _, f := range model.Tokens() {
+		value := f.Value(n.entity)
+		if value.IsZero() || f != model.Version && f != model.Updated && !f.ReadOnly {
+			continue
+		}
+
+		if written, ok := u.versions[n.row()]; ok && f == model.Version {
+			value = written
+		}
+
+		m.checks = append(m.checks, f)
+		m.values = append(m.values, n.bound(f, value.Interface()))
 	}
 }
 
@@ -3289,10 +3446,48 @@ func (u *unit) writeRow(ctx context.Context, to exec.Executor, n *node, w *rowWr
 			}
 		}
 
+		if n.whole() {
+			return u.missed(ctx, to, n, w.match)
+		}
+
 		return n.conflict()
 	}
 
 	return nil
+}
+
+// missed returns the error of a whole write that matched no row: a conflict if the
+// row is there and holds another version, and otherwise ErrNotFound. The entity may
+// never have been loaded, so a row that is not there is not one that went away.
+func (u *unit) missed(ctx context.Context, to exec.Executor, n *node, m rowMatch) error {
+	if len(m.checks) > 0 {
+		found, err := u.matchesOne(ctx, to, n.model, m.byKey().where(true))
+		if err != nil {
+			return err
+		}
+
+		if found {
+			return n.conflict()
+		}
+	}
+
+	return notFoundRow(n.model, n.entity)
+}
+
+// present returns ErrNotFound if the row of n, which has no field to write, is not
+// there.
+func (u *unit) present(ctx context.Context, to exec.Executor, n *node) error {
+	match, err := n.keyMatch()
+	if err != nil {
+		return err
+	}
+
+	found, err := u.matchesOne(ctx, to, n.model, match.where(true))
+	if err != nil || found {
+		return err
+	}
+
+	return notFoundRow(n.model, n.entity)
 }
 
 // countsChangedRows reports whether the dialect counts changed rows rather than
@@ -3400,7 +3595,9 @@ func (u *unit) commit(ctx context.Context) {
 	}
 
 	for _, n := range u.order {
-		if !n.remove && n.entry != nil {
+		// A whole write leaves relations alone, so what changed in them is still to
+		// be saved.
+		if !n.remove && !n.whole() && n.entry != nil {
 			if change := u.remember(n); !change.IsZero() {
 				undo = append(undo, change)
 			}
